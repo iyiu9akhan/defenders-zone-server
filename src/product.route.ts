@@ -4,11 +4,14 @@ import { getDb } from './config/db.js';
 
 export const productRouter = Router();
 
+const PUBLIC_CACHE_HEADER = 'public, s-maxage=60, stale-while-revalidate=120';
+
 // GET /products -> return all products from the products collection
 productRouter.get('/', async (req: Request, res: Response) => {
   try {
     const db = await getDb();
     const products = await db.collection('products').find().toArray();
+    res.set('Cache-Control', PUBLIC_CACHE_HEADER);
     res.json(products);
   } catch (error) {
     console.error(error);
@@ -27,6 +30,7 @@ productRouter.get('/slug/:slug', async (req: Request, res: Response) => {
       return res.status(404).json({ ok: false, message: 'Product not found' });
     }
 
+    res.set('Cache-Control', PUBLIC_CACHE_HEADER);
     res.json(product);
   } catch (error) {
     console.error(error);
@@ -50,6 +54,7 @@ productRouter.get('/:id', async (req: Request, res: Response) => {
       return res.status(404).json({ ok: false, message: 'Product not found' });
     }
 
+    res.set('Cache-Control', PUBLIC_CACHE_HEADER);
     res.json(product);
   } catch (error) {
     console.error(error);
