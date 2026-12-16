@@ -206,6 +206,22 @@ function generateOrderId(): string {
   return `DZ-ORD-${yy}${mm}${dd}-${suffix}`;
 }
 
+// GET /orders -> return all orders sorted by newest first
+orderRouter.get('/', async (_req: Request, res: Response) => {
+  try {
+    const db = await getDb();
+    const orders = await db
+      .collection('orders')
+      .find()
+      .sort({ createdAt: -1 })
+      .toArray();
+    return res.json(orders);
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ ok: false, message: 'Failed to load orders' });
+  }
+});
+
 // POST /orders -> validate order, verify stock and prices from DB, save order, and return 201
 orderRouter.post('/', async (req: Request, res: Response) => {
   const validation = validateOrderPayload(req.body);
