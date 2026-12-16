@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import cors from 'cors';
 import express, { type Request, type Response } from 'express';
+import { orderRouter } from './order.route.js';
 import { productRouter } from './product.route.js';
 
 const corsOrigins = (process.env.CORS_ORIGIN ?? 'http://localhost:3000')
@@ -42,5 +43,6 @@ app.get('/api/hello', (_req: Request, res: Response) => {
 });
 
 app.use('/products', productRouter);
+app.use('/orders', orderRouter);
 
 export default app;

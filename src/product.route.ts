@@ -4,7 +4,7 @@ import { getDb } from './config/db.js';
 
 export const productRouter = Router();
 
-// GET /products  -> all products
+// GET /products -> return all products from the products collection
 productRouter.get('/', async (req: Request, res: Response) => {
   try {
     const db = await getDb();
@@ -16,7 +16,25 @@ productRouter.get('/', async (req: Request, res: Response) => {
   }
 });
 
-// GET /products/:id  -> single product
+// GET /products/slug/:slug -> return one product matching the URL slug (used by the client product page)
+productRouter.get('/slug/:slug', async (req: Request, res: Response) => {
+  try {
+    const slug = String(req.params.slug).trim();
+    const db = await getDb();
+    const product = await db.collection('products').findOne({ slug });
+
+    if (!product) {
+      return res.status(404).json({ ok: false, message: 'Product not found' });
+    }
+
+    res.json(product);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ ok: false, message: 'Failed to load product' });
+  }
+});
+
+// GET /products/:id -> return one product by MongoDB ObjectId
 productRouter.get('/:id', async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);

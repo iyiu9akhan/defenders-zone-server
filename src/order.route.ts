@@ -1,0 +1,323 @@
+import { randomInt } from 'node:crypto';
+import { Router, type Request, type Response } from 'express';
+import { getDb } from './config/db.js';
+import { DELIVERY_CHARGE, type DeliveryArea } from './config/delivery.js';
+
+export const orderRouter = Router();
+
+// Module-level flag so we only create the unique orderId index once per server/container lifecycle
+let orderIndexCreated = false;
+
+interface CustomerInput {
+  name: string;
+  phone: string;
+  houseNo: string;
+  roadNo: string;
+  area: string;
+  city: string;
+  division: string;
+  note: string;
+}
+
+interface OrderItemInput {
+  productId: string;
+  color: string;
+  size: string;
+  quantity: number;
+}
+
+interface ValidatedOrderPayload {
+  customer: CustomerInput;
+  deliveryArea: DeliveryArea;
+  items: OrderItemInput[];
+}
+
+interface ProductColor {
+  name: string;
+  inStock: boolean;
+}
+
+interface ProductSize {
+  label: string;
+  inStock: boolean;
+}
+
+interface ProductDoc {
+  id: string;
+  code: string;
+  name: string;
+  price: number;
+  colors: ProductColor[];
+  sizes: ProductSize[];
+}
+
+// Read a required string field, trim it, and enforce a maximum character length
+function readRequiredString(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  maxLength: number,
+): string | { error: string } {
+  const raw = obj[key];
+  if (typeof raw !== 'string') {
+    return { error: `${label} is required` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { error: `${label} is required` };
+  }
+  if (trimmed.length > maxLength) {
+    return { error: `${label} must be at most ${maxLength} characters` };
+  }
+  return trimmed;
+}
+
+// Read an optional string field, trim it, and enforce a maximum character length
+function readOptionalString(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  maxLength: number,
+): string | { error: string } {
+  const raw = obj[key];
+  if (raw === undefined || raw === null) {
+    return '';
+  }
+  if (typeof raw !== 'string') {
+    return { error: `${label} must be text` };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > maxLength) {
+    return { error: `${label} must be at most ${maxLength} characters` };
+  }
+  return trimmed;
+}
+
+// Validate and normalize the incoming POST /orders request body without trusting any client prices
+function validateOrderPayload(
+  body: unknown,
+): { data: ValidatedOrderPayload } | { error: string } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'Invalid request body' };
+  }
+
+  const record = body as Record<string, unknown>;
+
+  // Validate customer object and its required/optional fields
+  if (!record.customer || typeof record.customer !== 'object' || Array.isArray(record.customer)) {
+    return { error: 'Customer details are required' };
+  }
+  const rawCustomer = record.customer as Record<string, unknown>;
+
+  const name = readRequiredString(rawCustomer, 'name', 'Name', 80);
+  if (typeof name !== 'string') return name;
+
+  const rawPhone = readRequiredString(rawCustomer, 'phone', 'Phone', 25);
+  if (typeof rawPhone !== 'string') return rawPhone;
+
+  // Strip spaces and dashes before checking Bangladesh mobile format (013-019 + 8 digits)
+  const phone = rawPhone.replace(/[\s-]+/g, '');
+  if (!/^01[3-9]\d{8}$/.test(phone)) {
+    return { error: 'Phone must be a valid Bangladesh mobile number (e.g. 01712345678)' };
+  }
+
+  const houseNo = readRequiredString(rawCustomer, 'houseNo', 'House no', 120);
+  if (typeof houseNo !== 'string') return houseNo;
+
+  const roadNo = readOptionalString(rawCustomer, 'roadNo', 'Road no', 120);
+  if (typeof roadNo !== 'string') return roadNo;
+
+  const area = readRequiredString(rawCustomer, 'area', 'Area', 120);
+  if (typeof area !== 'string') return area;
+
+  const city = readRequiredString(rawCustomer, 'city', 'City', 120);
+  if (typeof city !== 'string') return city;
+
+  const division = readRequiredString(rawCustomer, 'division', 'Division', 120);
+  if (typeof division !== 'string') return division;
+
+  const note = readOptionalString(rawCustomer, 'note', 'Note', 300);
+  if (typeof note !== 'string') return note;
+
+  // Validate deliveryArea against allowed keys in DELIVERY_CHARGE
+  if (
+    typeof record.deliveryArea !== 'string' ||
+    !Object.hasOwn(DELIVERY_CHARGE, record.deliveryArea)
+  ) {
+    return { error: 'Invalid delivery area' };
+  }
+  const deliveryArea = record.deliveryArea as DeliveryArea;
+
+  // Validate items array (1 to 20 items)
+  if (!Array.isArray(record.items) || record.items.length === 0) {
+    return { error: 'Order must contain at least one item' };
+  }
+  if (record.items.length > 20) {
+    return { error: 'Order cannot contain more than 20 items' };
+  }
+
+  const items: OrderItemInput[] = [];
+  for (let i = 0; i < record.items.length; i++) {
+    const rawItem = record.items[i];
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return { error: `Item ${i + 1} is invalid` };
+    }
+    const itemRecord = rawItem as Record<string, unknown>;
+
+    const productId = readRequiredString(itemRecord, 'productId', `Item ${i + 1} productId`, 80);
+    if (typeof productId !== 'string') return productId;
+
+    const color = readRequiredString(itemRecord, 'color', `Item ${i + 1} color`, 60);
+    if (typeof color !== 'string') return color;
+
+    const size = readRequiredString(itemRecord, 'size', `Item ${i + 1} size`, 60);
+    if (typeof size !== 'string') return size;
+
+    const qty = itemRecord.quantity;
+    if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > 10) {
+      return { error: `Item ${i + 1} quantity must be an integer between 1 and 10` };
+    }
+
+    items.push({ productId, color, size, quantity: qty });
+  }
+
+  return {
+    data: {
+      customer: { name, phone, houseNo, roadNo, area, city, division, note },
+      deliveryArea,
+      items,
+    },
+  };
+}
+
+// Generate an order ID in the format DZ-ORD-YYMMDD-XXXX using uppercase letters and digits
+function generateOrderId(): string {
+  const now = new Date();
+  const yy = String(now.getFullYear()).slice(-2);
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  let suffix = '';
+  for (let i = 0; i < 4; i++) {
+    suffix += chars[randomInt(chars.length)];
+  }
+
+  return `DZ-ORD-${yy}${mm}${dd}-${suffix}`;
+}
+
+// POST /orders -> validate order, verify stock and prices from DB, save order, and return 201
+orderRouter.post('/', async (req: Request, res: Response) => {
+  const validation = validateOrderPayload(req.body);
+  if ('error' in validation) {
+    return res.status(400).json({ ok: false, message: validation.error });
+  }
+
+  const { customer, deliveryArea, items } = validation.data;
+
+  try {
+    const db = await getDb();
+
+    // Load all requested products from the database by their custom id field
+    const productIds = [...new Set(items.map((item) => item.productId))];
+    const products = await db
+      .collection<ProductDoc>('products')
+      .find({ id: { $in: productIds } })
+      .toArray();
+
+    const productById = new Map<string, ProductDoc>();
+    for (const product of products) {
+      productById.set(product.id, product);
+    }
+
+    // Verify each item exists, its color & size are in stock, and compute totals from DB prices
+    const orderItems = [];
+    let subtotal = 0;
+
+    for (const item of items) {
+      const product = productById.get(item.productId);
+      if (!product) {
+        return res.status(400).json({ ok: false, message: `Product not found: ${item.productId}` });
+      }
+
+      const matchedColor = product.colors?.find((c) => c.name === item.color);
+      if (!matchedColor || !matchedColor.inStock) {
+        return res.status(400).json({
+          ok: false,
+          message: `Color "${item.color}" is out of stock for ${product.name}`,
+        });
+      }
+
+      const matchedSize = product.sizes?.find((s) => s.label === item.size);
+      if (!matchedSize || !matchedSize.inStock) {
+        return res.status(400).json({
+          ok: false,
+          message: `Size "${item.size}" is out of stock for ${product.name}`,
+        });
+      }
+
+      const price = product.price;
+      const lineTotal = price * item.quantity;
+      subtotal += lineTotal;
+
+      orderItems.push({
+        productId: product.id,
+        productCode: product.code,
+        productName: product.name,
+        color: item.color,
+        size: item.size,
+        price,
+        quantity: item.quantity,
+        lineTotal,
+      });
+    }
+
+    const deliveryCharge = DELIVERY_CHARGE[deliveryArea];
+    const total = subtotal + deliveryCharge;
+
+    // Lazily ensure a unique index on orderId before inserting
+    const ordersCollection = db.collection('orders');
+    if (!orderIndexCreated) {
+      await ordersCollection.createIndex({ orderId: 1 }, { unique: true });
+      orderIndexCreated = true;
+    }
+
+    // Insert the order, retrying up to 3 times if a generated orderId collides (error code 11000)
+    const createdAt = new Date();
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const orderId = generateOrderId();
+      const orderToSave = {
+        orderId,
+        customer,
+        deliveryArea,
+        items: orderItems,
+        subtotal,
+        deliveryCharge,
+        total,
+        status: 'pending' as const,
+        createdAt,
+      };
+
+      try {
+        await ordersCollection.insertOne({ ...orderToSave });
+        return res.status(201).json({ ok: true, order: orderToSave });
+      } catch (insertError) {
+        const isDuplicateKey =
+          typeof insertError === 'object' &&
+          insertError !== null &&
+          'code' in insertError &&
+          insertError.code === 11000;
+
+        if (isDuplicateKey && attempt < 3) {
+          continue;
+        }
+        throw insertError;
+      }
+    }
+
+    return res.status(500).json({ ok: false, message: 'Failed to place order' });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ ok: false, message: 'Failed to place order' });
+  }
+});
