@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import compression from 'compression';
 import cors from 'cors';
 import express, { type Request, type Response } from 'express';
 import { orderRouter } from './order.route.js';
@@ -28,6 +29,7 @@ app.use(
   }),
 );
 
+app.use(compression());
 app.use(express.json());
 
 app.get('/', (_req: Request, res: Response) => {
