@@ -1,8 +1,16 @@
+import 'dotenv/config';
 import cors from 'cors';
-import express from 'express';
-import { healthRouter } from './modules/health/health.route.js';
-import { productsRouter } from './modules/products/products.route.js';
-import { env } from './platform/config/env.js';
+import express, { type Request, type Response } from 'express';
+import { productRouter } from './product.route.js';
+
+const corsOrigins = (process.env.CORS_ORIGIN ?? 'http://localhost:3000')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+if (corsOrigins.includes('*')) {
+  throw new Error('CORS_ORIGIN must not contain wildcard "*"');
+}
 
 const app = express();
 
@@ -10,18 +18,29 @@ app.use(
   cors({
     origin(origin, callback) {
       // Allow non-browser clients (e.g. curl, server-to-server) with no Origin header
-      if (!origin || env.corsOrigins.includes(origin)) {
+      if (!origin || corsOrigins.includes(origin)) {
         callback(null, true);
         return;
       }
       callback(new Error(`Origin not allowed by CORS: ${origin}`));
     },
-  })
+  }),
 );
 
 app.use(express.json());
 
-app.use('/api', healthRouter);
-app.use('/api/products', productsRouter);
+app.get('/', (_req: Request, res: Response) => {
+  res.send('Server is running');
+});
+
+app.get('/api/hello', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    message: 'Backend is running',
+    time: new Date().toISOString(),
+  });
+});
+
+app.use('/products', productRouter);
 
 export default app;
