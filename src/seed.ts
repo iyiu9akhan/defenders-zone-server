@@ -1,29 +1,32 @@
 import { getDb } from './config/db.js';
-
-const demoProducts = [
-  { name: 'Defender Short Sock - Black', brand: 'Redtape', price: 250, image: '/products/short-black.jpg', category: 'short' },
-  { name: 'Defender Short Sock - White', brand: 'Redtape', price: 250, image: '/products/short-white.jpg', category: 'short' },
-  { name: 'Defender Short Sock - Grey', brand: 'Nike', price: 300, image: '/products/short-grey.jpg', category: 'short' },
-  { name: 'Defender Semi Long Sock - Black', brand: 'Redtape', price: 320, image: '/products/semi-black.jpg', category: 'semi-long' },
-  { name: 'Defender Semi Long Sock - Red', brand: 'Nike', price: 350, image: '/products/semi-red.jpg', category: 'semi-long' },
-  { name: 'Defender Performance Sock - Navy', brand: 'Nike', price: 400, image: '/products/performance-navy.jpg', category: 'performance' },
-];
+import { products } from './data/products.js';
 
 async function seed() {
   const db = await getDb();
-  const products = db.collection('products');
+  const collection = db.collection('products');
 
-  const count = await products.countDocuments();
-  if (count > 0) {
-    console.log(`products collection already has ${count} items, skipping seed`);
-    process.exit(0);
-  }
+  // 1. remove the old demo products first (they have no slug)
+  const removed = await collection.deleteMany({ slug: { $exists: false } });
 
-  const result = await products.insertMany(
-    demoProducts.map((product) => ({ ...product, createdAt: new Date() })),
+  // 2. now it is safe to create a unique index on slug
+  await collection.createIndex({ slug: 1 }, { unique: true });
+
+  // 3. upsert by slug: update if it exists, insert if it does not
+  const result = await collection.bulkWrite(
+    products.map((product) => ({
+      updateOne: {
+        filter: { slug: product.slug },
+        update: {
+          $set: { ...product, updatedAt: new Date() },
+          $setOnInsert: { createdAt: new Date() },
+        },
+        upsert: true,
+      },
+    })),
   );
 
-  console.log(`Inserted ${result.insertedCount} demo products`);
+  console.log(`Removed demo products: ${removed.deletedCount}`);
+  console.log(`Inserted: ${result.upsertedCount}, Updated: ${result.modifiedCount}`);
   process.exit(0);
 }
 
