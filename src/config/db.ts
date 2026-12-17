@@ -14,6 +14,10 @@ function createClientPromise(): Promise<MongoClient> {
     `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.joq5z4d.mongodb.net/?retryWrites=true&w=majority`,
     {
       maxPoolSize: 5,
+      serverSelectionTimeoutMS: 8000,
+      connectTimeoutMS: 8000,
+      socketTimeoutMS: 20000,
+      maxIdleTimeMS: 60000,
       serverApi: {
         version: ServerApiVersion.v1,
         strict: true,

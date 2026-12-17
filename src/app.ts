@@ -2,6 +2,7 @@ import 'dotenv/config';
 import compression from 'compression';
 import cors from 'cors';
 import express, { type Request, type Response } from 'express';
+import { getDb } from './config/db.js';
 import { orderRouter } from './order.route.js';
 import { productRouter } from './product.route.js';
 
@@ -42,6 +43,16 @@ app.get('/api/hello', (_req: Request, res: Response) => {
     message: 'Backend is running',
     time: new Date().toISOString(),
   });
+});
+
+app.get('/api/health', async (_req: Request, res: Response) => {
+  try {
+    await (await getDb()).command({ ping: 1 });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ ok: false });
+  }
 });
 
 app.use('/products', productRouter);
