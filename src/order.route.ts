@@ -1,7 +1,10 @@
 import { randomInt } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { getDb } from './config/db.js';
-import { DELIVERY_CHARGE, type DeliveryArea } from './config/delivery.js';
+import {
+  DELIVERY_CHARGE,
+  resolveOrderLocation,
+} from './config/delivery.js';
 
 export const orderRouter = Router();
 
@@ -13,9 +16,9 @@ interface CustomerInput {
   phone: string;
   houseNo: string;
   roadNo: string;
-  area: string;
-  city: string;
   division: string;
+  district: string;
+  upazila: string;
   note: string;
 }
 
@@ -28,7 +31,6 @@ interface OrderItemInput {
 
 interface ValidatedOrderPayload {
   customer: CustomerInput;
-  deliveryArea: DeliveryArea;
   items: OrderItemInput[];
 }
 
@@ -70,6 +72,26 @@ function readRequiredString(
     return { error: `${label} must be at most ${maxLength} characters` };
   }
   return trimmed;
+}
+
+// Read the first present string field from a list of accepted aliases.
+// This keeps the new structured fields compatible with the legacy city/area names.
+function readFirstRequiredString(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+  label: string,
+  maxLength: number,
+): string | { error: string } {
+  const key = keys.find(
+    (candidate) =>
+      obj[candidate] !== undefined &&
+      obj[candidate] !== null &&
+      obj[candidate] !== '',
+  );
+  if (!key) {
+    return { error: `${label} is required` };
+  }
+  return readRequiredString(obj, key, label, maxLength);
 }
 
 // Read an optional string field, trim it, and enforce a maximum character length
@@ -127,26 +149,31 @@ function validateOrderPayload(
   const roadNo = readOptionalString(rawCustomer, 'roadNo', 'Road no', 120);
   if (typeof roadNo !== 'string') return roadNo;
 
-  const area = readRequiredString(rawCustomer, 'area', 'Area', 120);
-  if (typeof area !== 'string') return area;
-
-  const city = readRequiredString(rawCustomer, 'city', 'City', 120);
-  if (typeof city !== 'string') return city;
-
   const division = readRequiredString(rawCustomer, 'division', 'Division', 120);
   if (typeof division !== 'string') return division;
+
+  // Accept the new structured names and the legacy city/area field names.
+  const district = readFirstRequiredString(
+    rawCustomer,
+    ['district', 'districtId', 'city'],
+    'District',
+    120,
+  );
+  if (typeof district !== 'string') return district;
+
+  const upazila = readFirstRequiredString(
+    rawCustomer,
+    ['upazila', 'upazilaId', 'thana', 'thanaId', 'area'],
+    'Upazila / Thana',
+    120,
+  );
+  if (typeof upazila !== 'string') return upazila;
 
   const note = readOptionalString(rawCustomer, 'note', 'Note', 300);
   if (typeof note !== 'string') return note;
 
-  // Validate deliveryArea against allowed keys in DELIVERY_CHARGE
-  if (
-    typeof record.deliveryArea !== 'string' ||
-    !Object.hasOwn(DELIVERY_CHARGE, record.deliveryArea)
-  ) {
-    return { error: 'Invalid delivery area' };
-  }
-  const deliveryArea = record.deliveryArea as DeliveryArea;
+  // Any client-sent deliveryArea or delivery charge is deliberately ignored:
+  // the server detects the area from the address and calculates the charge.
 
   // Validate items array (1 to 20 items)
   if (!Array.isArray(record.items) || record.items.length === 0) {
@@ -183,8 +210,7 @@ function validateOrderPayload(
 
   return {
     data: {
-      customer: { name, phone, houseNo, roadNo, area, city, division, note },
-      deliveryArea,
+      customer: { name, phone, houseNo, roadNo, division, district, upazila, note },
       items,
     },
   };
@@ -229,7 +255,36 @@ orderRouter.post('/', async (req: Request, res: Response) => {
     return res.status(400).json({ ok: false, message: validation.error });
   }
 
-  const { customer, deliveryArea, items } = validation.data;
+  const { customer, items } = validation.data;
+
+  // Validate the Division -> District -> Upazila/Thana hierarchy and detect
+  // the delivery area from it; never trust a client-sent area or charge.
+  const location = resolveOrderLocation(
+    customer.division,
+    customer.district,
+    customer.upazila,
+  );
+  if (!location) {
+    return res.status(400).json({
+      ok: false,
+      message:
+        'Invalid Division, District or Upazila/Thana. Please select a valid location.',
+    });
+  }
+
+  const deliveryArea = location.deliveryArea;
+
+  // Store canonical location names. The legacy city/area fields are kept
+  // alongside the new district/upazila/thana fields for compatibility.
+  const storedCustomer = {
+    ...customer,
+    division: location.division,
+    district: location.district,
+    upazila: location.upazila,
+    thana: location.thana,
+    city: location.district,
+    area: location.thana,
+  };
 
   try {
     const db = await getDb();
@@ -304,7 +359,7 @@ orderRouter.post('/', async (req: Request, res: Response) => {
       const orderId = generateOrderId();
       const orderToSave = {
         orderId,
-        customer,
+        customer: storedCustomer,
         deliveryArea,
         items: orderItems,
         subtotal,

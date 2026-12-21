@@ -11,6 +11,7 @@
     "seed": "tsx src/seed.ts"
   },
   "dependencies": {
+    "bangladesh-geo-data": "^4.0.9",
     "compression": "^1.8.2",
     "cors": "^2.8.6",
     "dotenv": "^16.6.1",
