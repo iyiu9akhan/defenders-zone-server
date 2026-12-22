@@ -6,10 +6,22 @@ import { getDb } from './config/db.js';
 import { orderRouter } from './order.route.js';
 import { productRouter } from './product.route.js';
 
-const corsOrigins = (process.env.CORS_ORIGIN ?? 'http://localhost:3000')
+const corsOriginEnv = process.env.CORS_ORIGIN?.trim();
+
+// In production, require CORS_ORIGIN explicitly instead of silently falling back to localhost
+if (process.env.NODE_ENV === 'production' && !corsOriginEnv) {
+  throw new Error('CORS_ORIGIN is required in production');
+}
+
+// Trim entries and strip trailing slashes so "https://site.com/" matches the browser's Origin header
+const corsOrigins = (corsOriginEnv || 'http://localhost:3000')
   .split(',')
-  .map((origin) => origin.trim())
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
   .filter(Boolean);
+
+if (corsOrigins.length === 0) {
+  throw new Error('CORS_ORIGIN must contain at least one origin');
+}
 
 if (corsOrigins.includes('*')) {
   throw new Error('CORS_ORIGIN must not contain wildcard "*"');
@@ -21,11 +33,13 @@ app.use(
   cors({
     origin(origin, callback) {
       // Allow non-browser clients (e.g. curl, server-to-server) with no Origin header
-      if (!origin || corsOrigins.includes(origin)) {
+      if (!origin) {
         callback(null, true);
         return;
       }
-      callback(new Error(`Origin not allowed by CORS: ${origin}`));
+      // Normalize the incoming Origin the same way as the configured entries
+      const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+      callback(null, corsOrigins.includes(normalizedOrigin));
     },
   }),
 );

@@ -6,12 +6,13 @@ const globalForMongo = globalThis as typeof globalThis & {
 };
 
 function createClientPromise(): Promise<MongoClient> {
-  if (!process.env.DB_USER || !process.env.DB_PASS) {
+  const { DB_USER, DB_PASS } = process.env;
+  if (!DB_USER || !DB_PASS) {
     throw new Error('Missing DB_USER or DB_PASS in environment variables');
   }
 
   const client = new MongoClient(
-    `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.joq5z4d.mongodb.net/?retryWrites=true&w=majority`,
+    `mongodb+srv://${encodeURIComponent(DB_USER)}:${encodeURIComponent(DB_PASS)}@cluster0.joq5z4d.mongodb.net/?retryWrites=true&w=majority`,
     {
       maxPoolSize: 5,
       serverSelectionTimeoutMS: 8000,
