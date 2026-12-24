@@ -3,7 +3,7 @@ import { Router, type Request, type Response } from 'express';
 import { getDb } from './config/db.js';
 import {
   DELIVERY_CHARGE,
-  resolveOrderLocation,
+  resolveOrderLocationDetailed,
 } from './config/delivery.js';
 
 export const orderRouter = Router();
@@ -243,19 +243,20 @@ orderRouter.post('/', async (req: Request, res: Response) => {
 
   // Validate the Division -> District -> Upazila/Thana hierarchy and detect
   // the delivery area from it; never trust a client-sent area or charge.
-  const location = resolveOrderLocation(
+  const locationResult = resolveOrderLocationDetailed(
     customer.division,
     customer.district,
     customer.upazila,
   );
-  if (!location) {
+  if ('error' in locationResult) {
     return res.status(400).json({
       ok: false,
-      message:
-        'Invalid Division, District or Upazila/Thana. Please select a valid location.',
+      field: locationResult.error.field,
+      message: locationResult.error.message,
     });
   }
 
+  const location = locationResult.location;
   const deliveryArea = location.deliveryArea;
 
   // Store canonical location names. The legacy city/area fields are kept

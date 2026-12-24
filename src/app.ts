@@ -5,6 +5,7 @@ import express, { type Request, type Response } from 'express';
 import { getDb } from './config/db.js';
 import { orderRouter } from './order.route.js';
 import { productRouter } from './product.route.js';
+import { telemetryRouter } from './telemetry.route.js';
 
 const corsOriginEnv = process.env.CORS_ORIGIN?.trim();
 
@@ -45,6 +46,11 @@ app.use(
 );
 
 app.use(compression());
+
+// Telemetry is mounted before the global JSON parser because it has its own
+// smaller body limit and an error handler for malformed or oversized payloads.
+app.use('/telemetry', telemetryRouter);
+
 app.use(express.json());
 
 app.get('/', (_req: Request, res: Response) => {

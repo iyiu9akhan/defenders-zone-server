@@ -66,6 +66,7 @@ function normalizeLocation(value: string): string {
 // Alternative spellings that are common in Bangladesh location datasets.
 // The key is the normalized canonical name from bangladesh-geo-data.
 const EXTRA_ALIASES: Record<string, readonly string[]> = {
+  astagram: ['austagram'],
   barishal: ['barisal'],
   bogra: ['bogura'],
   chapainawabganj: ['nawabganj'],
@@ -312,38 +313,104 @@ export interface ResolvedOrderLocation {
   deliveryArea: DeliveryArea;
 }
 
+export type LocationField = 'division' | 'district' | 'upazila';
+
+export interface LocationValidationError {
+  field: LocationField;
+  message: string;
+}
+
+export type OrderLocationResult =
+  | { location: ResolvedOrderLocation }
+  | { error: LocationValidationError };
+
 // Validate a full Division -> District -> Upazila/Thana combination and
-// return canonical names plus the independently detected delivery area.
-// Returns null for missing, unknown or mismatched locations.
-export function resolveOrderLocation(
+// return either canonical names plus the independently detected delivery area,
+// or a field-specific validation error that the API can show to the customer.
+export function resolveOrderLocationDetailed(
   divisionInput: string,
   districtInput: string,
   upazilaInput: string,
-): ResolvedOrderLocation | null {
-  const division: Division | null = findUnique(DIVISION_ENTRIES, divisionInput);
-  if (!division) return null;
+): OrderLocationResult {
+  const divisionValue = divisionInput.trim();
+  if (!divisionValue) {
+    return { error: { field: 'division', message: 'Division is required' } };
+  }
+
+  const division: Division | null = findUnique(DIVISION_ENTRIES, divisionValue);
+  if (!division) {
+    return {
+      error: {
+        field: 'division',
+        message: `Division "${divisionValue}" is not recognized`,
+      },
+    };
+  }
+
+  const districtValue = districtInput.trim();
+  if (!districtValue) {
+    return { error: { field: 'district', message: 'District is required' } };
+  }
 
   const district: District | null = findUnique(
     DISTRICT_ENTRIES,
-    districtInput,
+    districtValue,
     (item) => item.divisionId === division.id,
   );
-  if (!district) return null;
+  if (!district) {
+    // Look the district up without the division scope so we can tell the
+    // customer whether it is unknown or simply belongs to another division.
+    const districtAnywhere = findUnique(DISTRICT_ENTRIES, districtValue);
+    return {
+      error: {
+        field: 'district',
+        message: districtAnywhere
+          ? `District "${districtAnywhere.name}" does not belong to Division "${division.name}"`
+          : `District "${districtValue}" is not recognized`,
+      },
+    };
+  }
 
-  const thana = resolveThana(district, upazilaInput);
-  if (!thana) return null;
+  const upazilaValue = upazilaInput.trim();
+  if (!upazilaValue) {
+    return { error: { field: 'upazila', message: 'Upazila / Thana is required' } };
+  }
+
+  const thana = resolveThana(district, upazilaValue);
+  if (!thana) {
+    return {
+      error: {
+        field: 'upazila',
+        message: `Upazila / Thana "${upazilaValue}" is not a valid Upazila or Thana of District "${district.name}"`,
+      },
+    };
+  }
 
   const upazila: Upazila | null = thana.upazilaId
     ? UPAZILA_BY_ID.get(thana.upazilaId) ?? null
     : null;
 
   return {
-    division: division.name,
-    district: district.name,
-    upazila: upazila?.name ?? thana.name,
-    thana: thana.name,
-    deliveryArea: detectDeliveryArea(district, thana),
+    location: {
+      division: division.name,
+      district: district.name,
+      upazila: upazila?.name ?? thana.name,
+      thana: thana.name,
+      deliveryArea: detectDeliveryArea(district, thana),
+    },
   };
+}
+
+// Backwards-compatible helper: returns null for missing, unknown or
+// mismatched locations. New callers should use resolveOrderLocationDetailed
+// when they need to explain which field failed.
+export function resolveOrderLocation(
+  divisionInput: string,
+  districtInput: string,
+  upazilaInput: string,
+): ResolvedOrderLocation | null {
+  const result = resolveOrderLocationDetailed(divisionInput, districtInput, upazilaInput);
+  return 'location' in result ? result.location : null;
 }
 
 // Backwards-compatible helper for callers that only need the delivery area.
