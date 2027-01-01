@@ -11,109 +11,269 @@ export const orderRouter = Router();
 // Module-level flag so we only create the unique orderId index once per server/container lifecycle
 let orderIndexCreated = false;
 
-interface CustomerInput {
-  name: string;
-  phone: string;
-  houseNo: string;
-  roadNo: string;
-  division: string;
-  district: string;
-  upazila: string;
-  note: string;
-}
+// ONE-TIME index initialization (runs once per process lifetime)
+const ensureIndexes = async () => {
+  const db = await getDb();
+  const ordersCollection = db.collection('orders');
 
-interface OrderItemInput {
-  productId: string;
-  color: string;
-  size: string;
-  quantity: number;
-}
-
-interface ValidatedOrderPayload {
-  customer: CustomerInput;
-  items: OrderItemInput[];
-}
-
-interface ProductColor {
-  name: string;
-  inStock: boolean;
-}
-
-interface ProductSize {
-  label: string;
-  inStock: boolean;
-}
-
-interface ProductDoc {
-  id: string;
-  code: string;
-  name: string;
-  price: number;
-  colors: ProductColor[];
-  sizes: ProductSize[];
-}
-
-// Read a required string field, trim it, and enforce a maximum character length
-function readRequiredString(
-  obj: Record<string, unknown>,
-  key: string,
-  label: string,
-  maxLength: number,
-): string | { error: string } {
-  const raw = obj[key];
-  if (typeof raw !== 'string') {
-    return { error: `${label} is required` };
+  // Ensure unique index on orderId (idempotent across retries)
+  if (!orderIndexCreated) {
+    await ordersCollection.createIndex({ orderId: 1 }, { unique: true });
+    orderIndexCreated = true;
   }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { error: `${label} is required` };
-  }
-  if (trimmed.length > maxLength) {
-    return { error: `${label} must be at most ${maxLength} characters` };
-  }
-  return trimmed;
-}
 
-// Read the first present string field from a list of accepted aliases.
-// This keeps the new structured fields compatible with the legacy city/area names.
-function readFirstRequiredString(
-  obj: Record<string, unknown>,
-  keys: readonly string[],
-  label: string,
-  maxLength: number,
-): string | { error: string } {
-  const key = keys.find(
-    (candidate) =>
-      obj[candidate] !== undefined &&
-      obj[candidate] !== null &&
-      obj[candidate] !== '',
+  // Ensure unique sparse index on idempotencyKey (only when provided)
+  await ordersCollection.createIndex(
+    { idempotencyKey: 1 },
+    { unique: true, sparse: true }
   );
-  if (!key) {
-    return { error: `${label} is required` };
+
+  // Also ensure product.id index for fast lookup (was missing, caused full collection scans)
+  const productsCollection = db.collection<ProductDoc>('products');
+  await productsCollection.createIndex({ id: 1 });
+};
+
+// Run once immediately so the first request isn't blocked
+ensureIndexes().catch(() => {/* best‑effort; indexes may already exist */});
+
+// Accept idempotency key from header or body
+function getIdempotencyKey(req: Request): string | undefined {
+  // Prefer header, fall back to body field
+  const headerKey = req.headers['idempotency-key'];
+  if (typeof headerKey === 'string' && headerKey.trim()) {
+    return headerKey.trim();
   }
-  return readRequiredString(obj, key, label, maxLength);
+  if (req.body && typeof req.body.idempotencyKey === 'string') {
+    return req.body.idempotencyKey.trim();
+  }
+  return undefined;
 }
 
-// Read an optional string field, trim it, and enforce a maximum character length
-function readOptionalString(
-  obj: Record<string, unknown>,
-  key: string,
-  label: string,
-  maxLength: number,
-): string | { error: string } {
-  const raw = obj[key];
-  if (raw === undefined || raw === null) {
-    return '';
+// Timeout guard: 16s from the moment the handler starts
+const withTimeout = async <T>(
+  promise: Promise<T>,
+  res: Response,
+  timeoutMs = 16000
+): Promise<T | undefined> => {
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    if (!res.headersSent) {
+      res.status(504).json({ error: 'Order request timed out. Please retry safely.' });
+    }
+  }, timeoutMs);
+
+  try {
+    const result = await promise;
+    clearTimeout(timer);
+    return result;
+  } catch (error) {
+    clearTimeout(timer);
+    if (!timedOut && !res.headersSent) {
+      res.status(504).json({ error: 'Order request timed out. Please retry safely.' });
+    }
+    throw error;
   }
-  if (typeof raw !== 'string') {
-    return { error: `${label} must be text` };
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length > maxLength) {
-    return { error: `${label} must be at most ${maxLength} characters` };
-  }
-  return trimmed;
 }
+
+// POST /orders -> validate order, verify stock and prices from DB, save order, and return 201
+orderRouter.post('/', async (req: Request, res: Response) => {
+  const validation = validateOrderPayload(req.body);
+  if ('error' in validation) {
+    return res.status(400).json({ ok: false, message: validation.error });
+  }
+
+  const { customer, items } = validation.data;
+
+  // Validate the Division -> District -> Upazila/Thana hierarchy and detect
+  // the delivery area from it; never trust a client-sent area or charge.
+  const locationResult = resolveOrderLocationDetailed(
+    customer.division,
+    customer.district,
+    customer.upazila,
+  );
+  if ('error' in locationResult) {
+    return res.status(400).json({
+      ok: false,
+      field: locationResult.error.field,
+      message: locationResult.error.message,
+    });
+  }
+
+  const location = locationResult.location;
+  const deliveryArea = location.deliveryArea;
+
+  // Store canonical location names. The legacy city/area fields are kept
+  // alongside the new district/upazila/thana fields for compatibility.
+  const storedCustomer = {
+    ...customer,
+    division: location.division,
+    district: location.district,
+    upazila: location.upazila,
+    thana: location.thana,
+    city: location.district,
+    area: location.thana,
+  };
+
+  // Idempotency: if a key was provided, return the existing order if any
+  const idempotencyKey = getIdempotencyKey(req);
+  if (idempotencyKey) {
+    try {
+      const db = await getDb();
+      const ordersCollection = db.collection('orders');
+      const exact = await ordersCollection.findOne({ idempotencyKey });
+      if (exact) {
+        return res.status(200).json({ ok: true, order: exact });
+      }
+    } catch (_) {
+      // continue to normal flow if DB check fails
+    }
+  }
+
+  // Execute the core order logic with a 16s timeout guard
+  const handleOrder = async (): Promise<Response> => {
+    try {
+      const db = await getDb();
+
+      // Load all requested products from the database by their custom id field
+      const productIds = [...new Set(items.map((item) => item.productId))];
+      const products = await db
+        .collection<ProductDoc>('products')
+        .find({ id: { $in: productIds } })
+        .toArray();
+
+      const productById = new Map<string, ProductDoc>();
+      for (const product of products) {
+        productById.set(product.id, product);
+      }
+
+      // Verify each item exists, its color & size are in stock, and compute totals from DB prices
+      const orderItems = [];
+      let subtotal = 0;
+
+      for (const item of items) {
+        const product = productById.get(item.productId);
+        if (!product) {
+          return res.status(400).json({ ok: false, message: `Product not found: ${item.productId}` });
+        }
+
+        const matchedColor = product.colors?.find((c) => c.name === item.color);
+        if (!matchedColor || !matchedColor.inStock) {
+          return res.status(400).json({
+            ok: false,
+            message: `Color "${item.color}" is out of stock for ${product.name}`,
+          });
+        }
+
+        const matchedSize = product.sizes?.find((s) => s.label === item.size);
+        if (!matchedSize || !matchedSize.inStock) {
+          return res.status(400).json({
+            ok: false,
+            message: `Size "${item.size}" is out of stock for ${product.name}`,
+          });
+        }
+
+        const price = product.price;
+        const lineTotal = price * item.quantity;
+        subtotal += lineTotal;
+
+        orderItems.push({
+          productId: product.id,
+          productCode: product.code,
+          productName: product.name,
+          color: item.color,
+          size: item.size,
+          price,
+          quantity: item.quantity,
+          lineTotal,
+        });
+      }
+
+      const deliveryCharge = DELIVERY_CHARGE[deliveryArea];
+      const total = subtotal + deliveryCharge;
+
+      // Ensure unique indexes (orderId and idempotencyKey) — one-time only
+      const ordersCollection = db.collection('orders');
+      if (!orderIndexCreated) {
+        await ordersCollection.createIndex({ orderId: 1 }, { unique: true });
+        orderIndexCreated = true;
+      }
+      // Also ensure idempotencyKey index (sparse unique)
+      await ordersCollection.createIndex(
+        { idempotencyKey: 1 },
+        { unique: true, sparse: true }
+      );
+
+      const createdAt = new Date();
+
+      // Build the order document with optional idempotencyKey
+      const orderToSave: any = {
+        orderId: generateOrderId(),
+        customer: storedCustomer,
+        deliveryArea,
+        items: orderItems,
+        subtotal,
+        deliveryCharge: DELIVERY_CHARGE[deliveryArea],
+        total,
+        status: 'pending' as const,
+        createdAt,
+      };
+
+      // Attach idempotencyKey if provided (for deduplication on retry)
+      if (idempotencyKey) {
+        orderToSave.idempotencyKey = idempotencyKey;
+      }
+
+      // Insert the order, retrying up to 3 times if a generated orderId collides (error code 11000)
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await ordersCollection.insertOne(orderToSave);
+          // If an idempotencyKey was provided, also store it for future look‑ups
+          if (idempotencyKey) {
+            // Best‑effort re‑query in case of race; ignore not‑found
+            await ordersCollection.updateOne(
+              { orderId: orderToSave.orderId },
+              { $set: { idempotencyKey: idempotencyKey } }
+            );
+          }
+          return res.status(201).json({ ok: true, order: orderToSave });
+        } catch (insertError) {
+          const isDuplicateKey =
+            typeof insertError === 'object' &&
+            insertError !== null &&
+            'code' in insertError &&
+            insertError.code === 11000;
+
+          if (isDuplicateKey && attempt < 3) {
+            // Collision on orderId — retry with a new ID
+            // Regenerate orderId before continuing the retry loop
+            orderToSave.orderId = generateOrderId();
+            continue;
+          }
+          // If it's a duplicate key on idempotencyKey, fetch and return the existing order
+          if (isDuplicateKey && idempotencyKey) {
+            try {
+              const existing = await ordersCollection.findOne({ idempotencyKey });
+              if (existing) {
+                return res.status(200).json({ ok: true, order: existing });
+              }
+            } catch (_) {
+              // ignore
+            }
+          }
+          throw insertError;
+        }
+      }
+
+      return res.status(500).json({ ok: false, message: 'Failed to place order' });
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ ok: false, message: 'Failed to place order' });
+    }
+  };
+
+  return withTimeout(handleOrder(), res, 16000);
+});
 
 // Validate and normalize the incoming POST /orders request body without trusting any client prices
 function validateOrderPayload(
@@ -232,148 +392,107 @@ function generateOrderId(): string {
   return `DZ-ORD-${yy}${mm}${dd}-${suffix}`;
 }
 
-// POST /orders -> validate order, verify stock and prices from DB, save order, and return 201
-orderRouter.post('/', async (req: Request, res: Response) => {
-  const validation = validateOrderPayload(req.body);
-  if ('error' in validation) {
-    return res.status(400).json({ ok: false, message: validation.error });
+// Product type interfaces
+interface CustomerInput {
+  name: string;
+  phone: string;
+  houseNo: string;
+  roadNo: string;
+  division: string;
+  district: string;
+  upazila: string;
+  note: string;
+}
+
+interface OrderItemInput {
+  productId: string;
+  color: string;
+  size: string;
+  quantity: number;
+}
+
+interface ValidatedOrderPayload {
+  customer: CustomerInput;
+  items: OrderItemInput[];
+}
+
+interface ProductColor {
+  name: string;
+  inStock: boolean;
+}
+
+interface ProductSize {
+  label: string;
+  inStock: boolean;
+}
+
+interface ProductDoc {
+  id: string;
+  code: string;
+  name: string;
+  price: number;
+  colors: ProductColor[];
+  sizes: ProductSize[];
+}
+
+// Read a required string field, trim it, and enforce a maximum character length
+function readRequiredString(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  maxLength: number,
+): string | { error: string } {
+  const raw = obj[key];
+  if (typeof raw !== 'string') {
+    return { error: `${label} is required` };
   }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { error: `${label} is required` };
+  }
+  if (trimmed.length > maxLength) {
+    return { error: `${label} must be at most ${maxLength} characters` };
+  }
+  return trimmed;
+}
 
-  const { customer, items } = validation.data;
-
-  // Validate the Division -> District -> Upazila/Thana hierarchy and detect
-  // the delivery area from it; never trust a client-sent area or charge.
-  const locationResult = resolveOrderLocationDetailed(
-    customer.division,
-    customer.district,
-    customer.upazila,
+// Read the first present string field from a list of accepted aliases.
+// This keeps the new structured fields compatible with the legacy city/area names.
+function readFirstRequiredString(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+  label: string,
+  maxLength: number,
+): string | { error: string } {
+  const key = keys.find(
+    (candidate) =>
+      obj[candidate] !== undefined &&
+      obj[candidate] !== null &&
+      obj[candidate] !== '',
   );
-  if ('error' in locationResult) {
-    return res.status(400).json({
-      ok: false,
-      field: locationResult.error.field,
-      message: locationResult.error.message,
-    });
+  if (!key) {
+    return { error: `${label} is required` };
   }
+  return readRequiredString(obj, key, label, maxLength);
+}
 
-  const location = locationResult.location;
-  const deliveryArea = location.deliveryArea;
-
-  // Store canonical location names. The legacy city/area fields are kept
-  // alongside the new district/upazila/thana fields for compatibility.
-  const storedCustomer = {
-    ...customer,
-    division: location.division,
-    district: location.district,
-    upazila: location.upazila,
-    thana: location.thana,
-    city: location.district,
-    area: location.thana,
-  };
-
-  try {
-    const db = await getDb();
-
-    // Load all requested products from the database by their custom id field
-    const productIds = [...new Set(items.map((item) => item.productId))];
-    const products = await db
-      .collection<ProductDoc>('products')
-      .find({ id: { $in: productIds } })
-      .toArray();
-
-    const productById = new Map<string, ProductDoc>();
-    for (const product of products) {
-      productById.set(product.id, product);
-    }
-
-    // Verify each item exists, its color & size are in stock, and compute totals from DB prices
-    const orderItems = [];
-    let subtotal = 0;
-
-    for (const item of items) {
-      const product = productById.get(item.productId);
-      if (!product) {
-        return res.status(400).json({ ok: false, message: `Product not found: ${item.productId}` });
-      }
-
-      const matchedColor = product.colors?.find((c) => c.name === item.color);
-      if (!matchedColor || !matchedColor.inStock) {
-        return res.status(400).json({
-          ok: false,
-          message: `Color "${item.color}" is out of stock for ${product.name}`,
-        });
-      }
-
-      const matchedSize = product.sizes?.find((s) => s.label === item.size);
-      if (!matchedSize || !matchedSize.inStock) {
-        return res.status(400).json({
-          ok: false,
-          message: `Size "${item.size}" is out of stock for ${product.name}`,
-        });
-      }
-
-      const price = product.price;
-      const lineTotal = price * item.quantity;
-      subtotal += lineTotal;
-
-      orderItems.push({
-        productId: product.id,
-        productCode: product.code,
-        productName: product.name,
-        color: item.color,
-        size: item.size,
-        price,
-        quantity: item.quantity,
-        lineTotal,
-      });
-    }
-
-    const deliveryCharge = DELIVERY_CHARGE[deliveryArea];
-    const total = subtotal + deliveryCharge;
-
-    // Lazily ensure a unique index on orderId before inserting
-    const ordersCollection = db.collection('orders');
-    if (!orderIndexCreated) {
-      await ordersCollection.createIndex({ orderId: 1 }, { unique: true });
-      orderIndexCreated = true;
-    }
-
-    // Insert the order, retrying up to 3 times if a generated orderId collides (error code 11000)
-    const createdAt = new Date();
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const orderId = generateOrderId();
-      const orderToSave = {
-        orderId,
-        customer: storedCustomer,
-        deliveryArea,
-        items: orderItems,
-        subtotal,
-        deliveryCharge,
-        total,
-        status: 'pending' as const,
-        createdAt,
-      };
-
-      try {
-        await ordersCollection.insertOne({ ...orderToSave });
-        return res.status(201).json({ ok: true, order: orderToSave });
-      } catch (insertError) {
-        const isDuplicateKey =
-          typeof insertError === 'object' &&
-          insertError !== null &&
-          'code' in insertError &&
-          insertError.code === 11000;
-
-        if (isDuplicateKey && attempt < 3) {
-          continue;
-        }
-        throw insertError;
-      }
-    }
-
-    return res.status(500).json({ ok: false, message: 'Failed to place order' });
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ ok: false, message: 'Failed to place order' });
+// Read an optional string field, trim it, and enforce a maximum character length
+function readOptionalString(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  maxLength: number,
+): string | { error: string } {
+  const raw = obj[key];
+  if (raw === undefined || raw === null) {
+    return '';
   }
-});
+  if (typeof raw !== 'string') {
+    return { error: `${label} must be text` };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > maxLength) {
+    return { error: `${label} must be at most ${maxLength} characters` };
+  }
+  return trimmed;
+}
